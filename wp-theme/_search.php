@@ -7,6 +7,14 @@ function get_post_by_name(string $name, string $post_type = "page")
     return $query->have_posts() ? reset($query->posts) : null;
 }
 
+function get_search_extract_text($content)
+{
+    $content = preg_replace('/<!--\s*wp:html\b.*?<!--\s*\/wp:html\s*-->/s', ' ', $content);
+    $content = strip_shortcodes($content);
+
+    return trim(preg_replace('/\s+/', ' ', wp_strip_all_tags($content)));
+}
+
 function namespace_get_search_args()
 {
     $args = [];
@@ -93,7 +101,7 @@ function custom_api_search($request)
 
             $metadata = get_post_meta($post->ID);
 
-            $content_arr = get_extended($post->post_content);
+            $content_arr = get_extended(preg_replace('/<!--\s*wp:html\b.*?<!--\s*\/wp:html\s*-->/s', ' ', $post->post_content));
 
 
             if (trim($content_arr['main']) != ""):
@@ -116,7 +124,7 @@ function custom_api_search($request)
                 'parent_sub_type' => $parent->post_sub_type,
                 'parent_ID' => $parent->ID,
                 'parent_link' => get_permalink($parent->ID),
-                'extract' => substr(trim(preg_replace("/[\r\n]+/", " ", strip_tags($extract))), 0, 255) . " ...",
+                'extract' => mb_substr(get_search_extract_text($extract), 0, 255) . " ...",
                 'status' => $post->post_status,
 
                 'terms' => array_map(function ($term) {
