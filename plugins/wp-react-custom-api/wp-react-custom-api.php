@@ -305,6 +305,11 @@ add_action('rest_api_init', function () {
         'methods' => 'GET',
         'callback' => 'get_year_range_for_posts_callback',
     ));
+    register_rest_route('dg/v1', '/block-styles', array(
+        'methods' => 'GET',
+        'callback' => 'get_block_styles_callback',
+        'permission_callback' => '__return_true',
+    ));
     register_rest_route('dg/v1', '/posts', array(
         'methods' => 'GET',
         'callback' => 'get_custom_posts_with_years_callback',
