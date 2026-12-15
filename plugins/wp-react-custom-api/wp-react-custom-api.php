@@ -250,6 +250,7 @@ function get_custom_posts_with_years_callback($request) {
 const DG_BLOCK_STYLES_RESULT = 'dg_block_styles_css';
 const DG_BLOCK_STYLES_BUILD = 'dg_block_styles_build';
 const DG_BLOCK_STYLES_LOCK = 'dg_block_styles_lock';
+const DG_BLOCK_STYLES_BUILT_AT = 'dg_block_styles_built_at';
 const DG_BLOCK_STYLES_BATCH_HOOK = 'dg_block_styles_build_batch';
 const DG_BLOCK_STYLES_BATCH_SIZE = 25;
 const DG_BLOCK_STYLES_LOCK_TTL = 300;
@@ -284,8 +285,9 @@ function absolutize_css_urls($css, $base_url) {
 
 function get_block_styles_callback() {
     $css = get_option(DG_BLOCK_STYLES_RESULT);
+    $expired = time() - (int) get_option(DG_BLOCK_STYLES_BUILT_AT) > DAY_IN_SECONDS;
 
-    if (false === $css || false !== get_option(DG_BLOCK_STYLES_BUILD)) {
+    if (false === $css || $expired || false !== get_option(DG_BLOCK_STYLES_BUILD)) {
         schedule_block_styles_batch();
     }
 
@@ -335,10 +337,24 @@ function split_css_top_level_rules($css) {
     return $rules;
 }
 
+function new_block_styles_build() {
+    return array('token' => wp_generate_uuid4(), 'offset' => 0, 'rules' => array());
+}
+
+function forget_block_styles_build_cache() {
+    wp_cache_delete(DG_BLOCK_STYLES_BUILD, 'options');
+    wp_cache_delete('notoptions', 'options');
+}
+
 function schedule_block_styles_batch() {
-    if (false === get_option(DG_BLOCK_STYLES_BUILD)) {
-        add_option(DG_BLOCK_STYLES_BUILD, array('token' => wp_generate_uuid4(), 'offset' => 0, 'rules' => array()), '', 'no');
-    }
+    global $wpdb;
+
+    $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+        DG_BLOCK_STYLES_BUILD,
+        maybe_serialize(new_block_styles_build())
+    ));
+    forget_block_styles_build_cache();
 
     if (!wp_next_scheduled(DG_BLOCK_STYLES_BATCH_HOOK)) {
         wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
@@ -347,24 +363,83 @@ function schedule_block_styles_batch() {
 
 // Keeps the last completed result being served and starts a fresh build.
 function clear_block_styles_cache() {
-    update_option(DG_BLOCK_STYLES_BUILD, array('token' => wp_generate_uuid4(), 'offset' => 0, 'rules' => array()), false);
+    update_option(DG_BLOCK_STYLES_BUILD, new_block_styles_build(), false);
 
     if (!wp_next_scheduled(DG_BLOCK_STYLES_BATCH_HOOK)) {
         wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
     }
 }
 
+// Reads past the object cache, so a batch sees an invalidation made by another request.
+function read_block_styles_build() {
+    global $wpdb;
+
+    $raw = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+        DG_BLOCK_STYLES_BUILD
+    ));
+    $build = null === $raw ? null : maybe_unserialize($raw);
+
+    return is_array($build) ? array($raw, $build) : null;
+}
+
+// Replaces ($next array) or deletes ($next null) the build only while it still
+// holds the value the batch read, so an invalidation in between is never lost.
+function swap_block_styles_build($raw, $next) {
+    global $wpdb;
+
+    if (null === $next) {
+        $changed = $wpdb->query($wpdb->prepare(
+            "DELETE FROM {$wpdb->options} WHERE option_name = %s AND BINARY option_value = BINARY %s",
+            DG_BLOCK_STYLES_BUILD,
+            $raw
+        ));
+    } else {
+        $changed = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND BINARY option_value = BINARY %s",
+            maybe_serialize($next),
+            DG_BLOCK_STYLES_BUILD,
+            $raw
+        ));
+    }
+    forget_block_styles_build_cache();
+
+    return 1 === (int) $changed;
+}
+
 function acquire_block_styles_lock() {
-    if (add_option(DG_BLOCK_STYLES_LOCK, time(), '', 'no')) {
+    global $wpdb;
+
+    $now = time();
+    $inserted = $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+        DG_BLOCK_STYLES_LOCK,
+        $now
+    ));
+    if (1 === (int) $inserted) {
         return true;
     }
 
-    if (time() - (int) get_option(DG_BLOCK_STYLES_LOCK) > DG_BLOCK_STYLES_LOCK_TTL) {
-        delete_option(DG_BLOCK_STYLES_LOCK);
-        return add_option(DG_BLOCK_STYLES_LOCK, time(), '', 'no');
+    $held_since = $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+        DG_BLOCK_STYLES_LOCK
+    ));
+    if (null === $held_since || $now - (int) $held_since <= DG_BLOCK_STYLES_LOCK_TTL) {
+        return false;
     }
 
-    return false;
+    return 1 === (int) $wpdb->query($wpdb->prepare(
+        "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+        $now,
+        DG_BLOCK_STYLES_LOCK,
+        $held_since
+    ));
+}
+
+function release_block_styles_lock() {
+    global $wpdb;
+
+    $wpdb->delete($wpdb->options, array('option_name' => DG_BLOCK_STYLES_LOCK));
 }
 
 function build_block_styles_batch() {
@@ -373,10 +448,11 @@ function build_block_styles_batch() {
     }
 
     try {
-        $build = get_option(DG_BLOCK_STYLES_BUILD);
-        if (!is_array($build)) {
+        $state = read_block_styles_build();
+        if (null === $state) {
             return;
         }
+        list($raw, $build) = $state;
 
         $post_ids = get_posts(array(
             'post_type' => 'any',
@@ -389,6 +465,10 @@ function build_block_styles_batch() {
             'no_found_rows' => true,
         ));
 
+        // Loads the batch's rows in one query, without the multilingual
+        // plugin's per-language translation that full post queries apply.
+        _prime_post_caches($post_ids, false, false);
+
         foreach ($post_ids as $post_id) {
             foreach (get_post_content_language_variants($post_id) as $content) {
                 do_blocks($content);
@@ -398,26 +478,22 @@ function build_block_styles_batch() {
         $batch_css = wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
         $rules = array_values(array_unique(array_merge($build['rules'], split_css_top_level_rules($batch_css))));
 
-        $current = get_option(DG_BLOCK_STYLES_BUILD);
-        if (!is_array($current) || $current['token'] !== $build['token']) {
-            if (is_array($current)) {
-                wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
-            }
-            return;
-        }
-
         if (count($post_ids) < DG_BLOCK_STYLES_BATCH_SIZE) {
-            update_option(DG_BLOCK_STYLES_RESULT, get_block_styles_base_css() . implode('', $rules), false);
-            delete_option(DG_BLOCK_STYLES_BUILD);
-            return;
+            if (swap_block_styles_build($raw, null)) {
+                update_option(DG_BLOCK_STYLES_RESULT, get_block_styles_base_css() . implode('', $rules), false);
+                update_option(DG_BLOCK_STYLES_BUILT_AT, time(), false);
+            }
+        } else {
+            $build['offset'] += DG_BLOCK_STYLES_BATCH_SIZE;
+            $build['rules'] = $rules;
+            swap_block_styles_build($raw, $build);
         }
 
-        $build['offset'] += DG_BLOCK_STYLES_BATCH_SIZE;
-        $build['rules'] = $rules;
-        update_option(DG_BLOCK_STYLES_BUILD, $build, false);
-        wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+        if (null !== read_block_styles_build() && !wp_next_scheduled(DG_BLOCK_STYLES_BATCH_HOOK)) {
+            wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+        }
     } finally {
-        delete_option(DG_BLOCK_STYLES_LOCK);
+        release_block_styles_lock();
     }
 }
 
