@@ -274,9 +274,9 @@ function get_block_styles_base_css() {
 // Inlined CSS loses its stylesheet URL as the base for relative url() values.
 function absolutize_css_urls($css, $base_url) {
     return preg_replace_callback(
-        '/url\(\s*(["\']?)(?!data:|https?:|\/|#)([^"\')\s]+)\1\s*\)/i',
+        '/url\(\s*(["\']?)(?!data:|https?:|\/\/|#)([^"\')\s]+)\1\s*\)/i',
         function ($matches) use ($base_url) {
-            return 'url(' . $matches[1] . trailingslashit($base_url) . $matches[2] . $matches[1] . ')';
+            return 'url(' . $matches[1] . WP_Http::make_absolute_url($matches[2], trailingslashit($base_url)) . $matches[1] . ')';
         },
         $css
     );
