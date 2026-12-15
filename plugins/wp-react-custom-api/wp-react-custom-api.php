@@ -247,46 +247,181 @@ function get_custom_posts_with_years_callback($request) {
     return $response;
 }
 
-const DG_BLOCK_STYLES_TRANSIENT = 'dg_block_styles_css';
+const DG_BLOCK_STYLES_RESULT = 'dg_block_styles_css';
+const DG_BLOCK_STYLES_BUILD = 'dg_block_styles_build';
+const DG_BLOCK_STYLES_LOCK = 'dg_block_styles_lock';
+const DG_BLOCK_STYLES_BATCH_HOOK = 'dg_block_styles_build_batch';
+const DG_BLOCK_STYLES_BATCH_SIZE = 25;
+const DG_BLOCK_STYLES_LOCK_TTL = 300;
 
 // A headless frontend never runs wp_head, so the global stylesheet (base
 // .is-layout-flex/flow/constrained rules) and the per-render wp-container-*
-// block-support rules are never printed. Rendering every published post's
-// blocks once fills the style engine's block-supports store with all of them.
+// block-support rules are never printed. Rendering published posts' blocks
+// fills the style engine's block-supports store, which lives only for one
+// PHP process, so the posts are rendered in cron batches and each batch's
+// rules are collected. Requests are served the last completed result.
+function get_block_styles_base_css() {
+    $css = wp_get_global_stylesheet();
+
+    $theme_stylesheet = get_stylesheet_directory() . '/style.css';
+    if (is_readable($theme_stylesheet)) {
+        $css .= absolutize_css_urls(file_get_contents($theme_stylesheet), get_stylesheet_directory_uri());
+    }
+
+    return $css;
+}
+
+// Inlined CSS loses its stylesheet URL as the base for relative url() values.
+function absolutize_css_urls($css, $base_url) {
+    return preg_replace_callback(
+        '/url\(\s*(["\']?)(?!data:|https?:|\/|#)([^"\')\s]+)\1\s*\)/i',
+        function ($matches) use ($base_url) {
+            return 'url(' . $matches[1] . trailingslashit($base_url) . $matches[2] . $matches[1] . ')';
+        },
+        $css
+    );
+}
+
 function get_block_styles_callback() {
-    $css = get_transient(DG_BLOCK_STYLES_TRANSIENT);
+    $css = get_option(DG_BLOCK_STYLES_RESULT);
 
-    if (false === $css) {
-        $css = wp_get_global_stylesheet();
+    if (false === $css || false !== get_option(DG_BLOCK_STYLES_BUILD)) {
+        schedule_block_styles_batch();
+    }
 
-        $posts = get_posts(array(
+    return array('css' => false === $css ? get_block_styles_base_css() : $css);
+}
+
+// With the multilingual plugin, display-context post_content is already
+// reduced to the current language, but the CSS is served to every language.
+// Translations can use different layouts, so render all of them.
+function get_post_content_language_variants($post_id) {
+    $content = get_post_field('post_content', $post_id, 'raw');
+
+    if (!function_exists('wpm_get_languages') || !function_exists('wpm_translate_value')) {
+        return array($content);
+    }
+
+    $languages = array_keys(wpm_get_languages());
+    if (empty($languages)) {
+        return array(get_post_field('post_content', $post_id));
+    }
+
+    $variants = array();
+    foreach ($languages as $language) {
+        $variants[] = wpm_translate_value($content, $language);
+    }
+
+    return array_unique($variants);
+}
+
+function split_css_top_level_rules($css) {
+    $rules = array();
+    $depth = 0;
+    $start = 0;
+
+    for ($i = 0, $length = strlen($css); $i < $length; $i++) {
+        if ('{' === $css[$i]) {
+            $depth++;
+        } elseif ('}' === $css[$i]) {
+            $depth--;
+            if (0 === $depth) {
+                $rules[] = substr($css, $start, $i - $start + 1);
+                $start = $i + 1;
+            }
+        }
+    }
+
+    return $rules;
+}
+
+function schedule_block_styles_batch() {
+    if (false === get_option(DG_BLOCK_STYLES_BUILD)) {
+        add_option(DG_BLOCK_STYLES_BUILD, array('token' => wp_generate_uuid4(), 'offset' => 0, 'rules' => array()), '', 'no');
+    }
+
+    if (!wp_next_scheduled(DG_BLOCK_STYLES_BATCH_HOOK)) {
+        wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+    }
+}
+
+// Keeps the last completed result being served and starts a fresh build.
+function clear_block_styles_cache() {
+    update_option(DG_BLOCK_STYLES_BUILD, array('token' => wp_generate_uuid4(), 'offset' => 0, 'rules' => array()), false);
+
+    if (!wp_next_scheduled(DG_BLOCK_STYLES_BATCH_HOOK)) {
+        wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+    }
+}
+
+function acquire_block_styles_lock() {
+    if (add_option(DG_BLOCK_STYLES_LOCK, time(), '', 'no')) {
+        return true;
+    }
+
+    if (time() - (int) get_option(DG_BLOCK_STYLES_LOCK) > DG_BLOCK_STYLES_LOCK_TTL) {
+        delete_option(DG_BLOCK_STYLES_LOCK);
+        return add_option(DG_BLOCK_STYLES_LOCK, time(), '', 'no');
+    }
+
+    return false;
+}
+
+function build_block_styles_batch() {
+    if (!acquire_block_styles_lock()) {
+        return;
+    }
+
+    try {
+        $build = get_option(DG_BLOCK_STYLES_BUILD);
+        if (!is_array($build)) {
+            return;
+        }
+
+        $post_ids = get_posts(array(
             'post_type' => 'any',
             'post_status' => 'publish',
-            'posts_per_page' => -1,
+            'posts_per_page' => DG_BLOCK_STYLES_BATCH_SIZE,
+            'offset' => $build['offset'],
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'fields' => 'ids',
             'no_found_rows' => true,
         ));
 
-        foreach ($posts as $post) {
-            do_blocks(get_post_field('post_content', $post));
+        foreach ($post_ids as $post_id) {
+            foreach (get_post_content_language_variants($post_id) as $content) {
+                do_blocks($content);
+            }
         }
 
-        $css .= wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
+        $batch_css = wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
+        $rules = array_values(array_unique(array_merge($build['rules'], split_css_top_level_rules($batch_css))));
 
-        $theme_stylesheet = get_stylesheet_directory() . '/style.css';
-        if (is_readable($theme_stylesheet)) {
-            $css .= file_get_contents($theme_stylesheet);
+        $current = get_option(DG_BLOCK_STYLES_BUILD);
+        if (!is_array($current) || $current['token'] !== $build['token']) {
+            if (is_array($current)) {
+                wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+            }
+            return;
         }
 
-        set_transient(DG_BLOCK_STYLES_TRANSIENT, $css, DAY_IN_SECONDS);
+        if (count($post_ids) < DG_BLOCK_STYLES_BATCH_SIZE) {
+            update_option(DG_BLOCK_STYLES_RESULT, get_block_styles_base_css() . implode('', $rules), false);
+            delete_option(DG_BLOCK_STYLES_BUILD);
+            return;
+        }
+
+        $build['offset'] += DG_BLOCK_STYLES_BATCH_SIZE;
+        $build['rules'] = $rules;
+        update_option(DG_BLOCK_STYLES_BUILD, $build, false);
+        wp_schedule_single_event(time(), DG_BLOCK_STYLES_BATCH_HOOK);
+    } finally {
+        delete_option(DG_BLOCK_STYLES_LOCK);
     }
-
-    return array('css' => $css);
 }
 
-function clear_block_styles_cache() {
-    delete_transient(DG_BLOCK_STYLES_TRANSIENT);
-}
-
+add_action(DG_BLOCK_STYLES_BATCH_HOOK, 'build_block_styles_batch');
 add_action('save_post', 'clear_block_styles_cache');
 add_action('deleted_post', 'clear_block_styles_cache');
 add_action('switch_theme', 'clear_block_styles_cache');
