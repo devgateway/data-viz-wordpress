@@ -259,16 +259,15 @@ function get_block_styles_callback() {
     if (false === $css) {
         $css = wp_get_global_stylesheet();
 
-        $post_ids = get_posts(array(
+        $posts = get_posts(array(
             'post_type' => 'any',
             'post_status' => 'publish',
             'posts_per_page' => -1,
-            'fields' => 'ids',
             'no_found_rows' => true,
         ));
 
-        foreach ($post_ids as $post_id) {
-            do_blocks(get_post_field('post_content', $post_id));
+        foreach ($posts as $post) {
+            do_blocks(get_post_field('post_content', $post));
         }
 
         $css .= wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
