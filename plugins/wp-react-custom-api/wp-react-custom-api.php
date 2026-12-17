@@ -255,7 +255,12 @@ function get_block_styles_callback() {
 
     $theme_stylesheet = get_stylesheet_directory() . '/style.css';
     if (is_readable($theme_stylesheet)) {
-        $css .= absolutize_css_urls(file_get_contents($theme_stylesheet), get_stylesheet_directory_uri());
+        $theme_css = preg_replace('#/\*.*?\*/#s', '', file_get_contents($theme_stylesheet));
+        $theme_css = absolutize_css_urls($theme_css, get_stylesheet_directory_uri());
+
+        // Browsers ignore an @import that follows any other rule.
+        preg_match_all('/@import\s[^;]+;/i', $theme_css, $imports);
+        $css = implode("\n", $imports[0]) . "\n" . $css . str_replace($imports[0], '', $theme_css);
     }
 
     return array('css' => $css);
@@ -263,12 +268,35 @@ function get_block_styles_callback() {
 
 // Inlined CSS loses its stylesheet URL as the base for relative url() values.
 function absolutize_css_urls($css, $base_url) {
-    return preg_replace_callback(
-        '/url\(\s*(["\']?)(?!data:|https?:|\/\/|#)([^"\')\s]+)\1\s*\)/i',
-        function ($matches) use ($base_url) {
-            return 'url(' . $matches[1] . WP_Http::make_absolute_url($matches[2], trailingslashit($base_url)) . $matches[1] . ')';
+    $base = trailingslashit($base_url);
+    $resolve = function ($url) use ($base) {
+        $url = trim($url);
+        return preg_match('#^(?:data:|https?:|//|\#)#i', $url) ? $url : WP_Http::make_absolute_url($url, $base);
+    };
+
+    $css = preg_replace_callback(
+        '/@import\s+(["\'])(.*?)\1/i',
+        function ($matches) use ($resolve) {
+            return '@import ' . $matches[1] . $resolve($matches[2]) . $matches[1];
         },
         $css
+    );
+
+    return preg_replace_callback(
+        '/url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)\s]*))\s*\)/i',
+        function ($matches) use ($resolve) {
+            if (null !== $matches[1]) {
+                return 'url("' . $resolve($matches[1]) . '")';
+            }
+            if (null !== $matches[2]) {
+                return "url('" . $resolve($matches[2]) . "')";
+            }
+            return 'url(' . $resolve($matches[3]) . ')';
+        },
+        $css,
+        -1,
+        $count,
+        PREG_UNMATCHED_AS_NULL
     );
 }
 
@@ -277,14 +305,43 @@ function absolutize_css_urls($css, $base_url) {
 function get_page_styles_callback($request) {
     $post = get_post((int) $request['id']);
 
-    if (!$post || 'publish' !== $post->post_status || post_password_required($post)) {
+    if (!$post || !is_post_publicly_viewable($post) || post_password_required($post)) {
         return new WP_Error('rest_post_invalid_id', 'Invalid post ID.', array('status' => 404));
     }
 
+    $previous_post = $GLOBALS['post'] ?? null;
+    $GLOBALS['post'] = $post;
+    setup_postdata($post);
+
     do_blocks(get_post_field('post_content', $post));
+
+    $GLOBALS['post'] = $previous_post;
+    if ($previous_post) {
+        setup_postdata($previous_post);
+    }
 
     return array('css' => wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false)));
 }
+
+// A <link rel="stylesheet"> is only accepted as text/css, so the style routes can
+// serve their CSS raw with ?format=css. The default stays JSON for existing callers.
+function serve_styles_as_css($served, $result, $request) {
+    if ($served || 'css' !== $request->get_param('format') || !preg_match('#^/dg/v1/(block|page)-styles#', $request->get_route())) {
+        return $served;
+    }
+
+    $data = $result->get_data();
+    if (!is_array($data) || !isset($data['css'])) {
+        return $served;
+    }
+
+    header('Content-Type: text/css; charset=UTF-8');
+    echo $data['css'];
+
+    return true;
+}
+
+add_filter('rest_pre_serve_request', 'serve_styles_as_css', 10, 3);
 
 add_action('rest_api_init', function () {
     register_rest_route('util-api/v1', '/test', array(
