@@ -309,6 +309,14 @@ function get_page_styles_callback($request) {
         return new WP_Error('rest_post_invalid_id', 'Invalid post ID.', array('status' => 404));
     }
 
+    // Anonymous callers can hit this route, so render each post at most once per
+    // revision; the key changes whenever the post is modified.
+    $cache_key = 'dg_page_styles_' . $post->ID . '_' . md5($post->post_modified_gmt);
+    $cached = get_transient($cache_key);
+    if (false !== $cached) {
+        return array('css' => $cached);
+    }
+
     $previous_post = $GLOBALS['post'] ?? null;
     $GLOBALS['post'] = $post;
     setup_postdata($post);
@@ -320,7 +328,10 @@ function get_page_styles_callback($request) {
         setup_postdata($previous_post);
     }
 
-    return array('css' => wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false)));
+    $css = wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
+    set_transient($cache_key, $css, DAY_IN_SECONDS);
+
+    return array('css' => $css);
 }
 
 // A <link rel="stylesheet"> is only accepted as text/css, so the style routes can
