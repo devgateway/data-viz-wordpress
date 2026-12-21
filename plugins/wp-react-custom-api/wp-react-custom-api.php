@@ -259,7 +259,8 @@ function get_block_styles_callback() {
         $theme_css = absolutize_css_urls($theme_css, get_stylesheet_directory_uri());
 
         // Browsers ignore an @import that follows any other rule.
-        preg_match_all('/@import\s[^;]+;/i', $theme_css, $imports);
+        // The URL may be quoted or in url(), and can contain ";" (e.g. Google Fonts wght@300;400).
+        preg_match_all('/@import\s+(?:"[^"]*"|\'[^\']*\'|url\(\s*(?:"[^"]*"|\'[^\']*\'|[^)]*)\s*\))[^;]*;/i', $theme_css, $imports);
         $css = implode("\n", $imports[0]) . "\n" . $css . str_replace($imports[0], '', $theme_css);
     }
 
