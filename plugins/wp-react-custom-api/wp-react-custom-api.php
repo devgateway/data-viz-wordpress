@@ -312,7 +312,8 @@ function get_page_styles_callback($request) {
 
     // Anonymous callers can hit this route, so render each post at most once per
     // revision; the key changes whenever the post is modified.
-    $cache_key = 'dg_page_styles_' . $post->ID . '_' . md5($post->post_modified_gmt);
+    $language = function_exists('wpm_get_language') ? wpm_get_language() : '';
+    $cache_key = 'dg_page_styles_' . $post->ID . '_' . md5($post->post_modified_gmt . '|' . $language);
     $cached = get_transient($cache_key);
     if (false !== $cached) {
         return array('css' => $cached);
