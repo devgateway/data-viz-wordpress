@@ -247,45 +247,114 @@ function get_custom_posts_with_years_callback($request) {
     return $response;
 }
 
-const DG_BLOCK_STYLES_TRANSIENT = 'dg_block_styles_css';
-
 // A headless frontend never runs wp_head, so the global stylesheet (base
-// .is-layout-flex/flow/constrained rules) and the per-render wp-container-*
-// block-support rules are never printed. Rendering every published post's
-// blocks once fills the style engine's block-supports store with all of them.
+// .is-layout-flex/flow/constrained rules) and the active theme's style.css
+// are never printed. Return them for the frontend to inject.
 function get_block_styles_callback() {
-    $css = get_transient(DG_BLOCK_STYLES_TRANSIENT);
+    $css = wp_get_global_stylesheet();
 
-    if (false === $css) {
-        $css = wp_get_global_stylesheet();
+    $theme_stylesheet = get_stylesheet_directory() . '/style.css';
+    if (is_readable($theme_stylesheet)) {
+        $theme_css = preg_replace('#/\*.*?\*/#s', '', file_get_contents($theme_stylesheet));
+        $theme_css = absolutize_css_urls($theme_css, get_stylesheet_directory_uri());
 
-        $post_ids = get_posts(array(
-            'post_type' => 'any',
-            'post_status' => 'publish',
-            'posts_per_page' => -1,
-            'fields' => 'ids',
-            'no_found_rows' => true,
-        ));
-
-        foreach ($post_ids as $post_id) {
-            do_blocks(get_post_field('post_content', $post_id));
-        }
-
-        $css .= wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
-
-        set_transient(DG_BLOCK_STYLES_TRANSIENT, $css, DAY_IN_SECONDS);
+        // Browsers ignore an @import that follows any other rule.
+        // The URL may be quoted or in url(), and can contain ";" (e.g. Google Fonts wght@300;400).
+        preg_match_all('/@import\s+(?:"[^"]*"|\'[^\']*\'|url\(\s*(?:"[^"]*"|\'[^\']*\'|[^)]*)\s*\))[^;]*;/i', $theme_css, $imports);
+        $css = implode("\n", $imports[0]) . "\n" . $css . str_replace($imports[0], '', $theme_css);
     }
 
     return array('css' => $css);
 }
 
-function clear_block_styles_cache() {
-    delete_transient(DG_BLOCK_STYLES_TRANSIENT);
+// Inlined CSS loses its stylesheet URL as the base for relative url() values.
+function absolutize_css_urls($css, $base_url) {
+    $base = trailingslashit($base_url);
+    $resolve = function ($url) use ($base) {
+        $url = trim($url);
+        return preg_match('#^(?:data:|https?:|//|\#)#i', $url) ? $url : WP_Http::make_absolute_url($url, $base);
+    };
+
+    $css = preg_replace_callback(
+        '/@import\s+(["\'])(.*?)\1/i',
+        function ($matches) use ($resolve) {
+            return '@import ' . $matches[1] . $resolve($matches[2]) . $matches[1];
+        },
+        $css
+    );
+
+    return preg_replace_callback(
+        '/url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)\s]*))\s*\)/i',
+        function ($matches) use ($resolve) {
+            if (null !== $matches[1]) {
+                return 'url("' . $resolve($matches[1]) . '")';
+            }
+            if (null !== $matches[2]) {
+                return "url('" . $resolve($matches[2]) . "')";
+            }
+            return 'url(' . $resolve($matches[3]) . ')';
+        },
+        $css,
+        -1,
+        $count,
+        PREG_UNMATCHED_AS_NULL
+    );
 }
 
-add_action('save_post', 'clear_block_styles_cache');
-add_action('deleted_post', 'clear_block_styles_cache');
-add_action('switch_theme', 'clear_block_styles_cache');
+// Rendering a post's blocks fills the style engine's block-supports store with its
+// wp-container-* layout rules, which wp_head would print on a normal page.
+function get_page_styles_callback($request) {
+    $post = get_post((int) $request['id']);
+
+    if (!$post || !is_post_publicly_viewable($post) || post_password_required($post)) {
+        return new WP_Error('rest_post_invalid_id', 'Invalid post ID.', array('status' => 404));
+    }
+
+    // Anonymous callers can hit this route, so render each post at most once per
+    // revision; the key changes whenever the post is modified.
+    $language = function_exists('wpm_get_language') ? wpm_get_language() : '';
+    $cache_key = 'dg_page_styles_' . $post->ID . '_' . md5($post->post_modified_gmt . '|' . $language);
+    $cached = get_transient($cache_key);
+    if (false !== $cached) {
+        return array('css' => $cached);
+    }
+
+    $previous_post = $GLOBALS['post'] ?? null;
+    $GLOBALS['post'] = $post;
+    setup_postdata($post);
+
+    do_blocks(get_post_field('post_content', $post));
+
+    $GLOBALS['post'] = $previous_post;
+    if ($previous_post) {
+        setup_postdata($previous_post);
+    }
+
+    $css = wp_style_engine_get_stylesheet_from_context('block-supports', array('prettify' => false));
+    set_transient($cache_key, $css, DAY_IN_SECONDS);
+
+    return array('css' => $css);
+}
+
+// A <link rel="stylesheet"> is only accepted as text/css, so the style routes can
+// serve their CSS raw with ?format=css. The default stays JSON for existing callers.
+function serve_styles_as_css($served, $result, $request) {
+    if ($served || 'css' !== $request->get_param('format') || !preg_match('#^/dg/v1/(block|page)-styles#', $request->get_route())) {
+        return $served;
+    }
+
+    $data = $result->get_data();
+    if (!is_array($data) || !isset($data['css'])) {
+        return $served;
+    }
+
+    header('Content-Type: text/css; charset=UTF-8');
+    echo $data['css'];
+
+    return true;
+}
+
+add_filter('rest_pre_serve_request', 'serve_styles_as_css', 10, 3);
 
 add_action('rest_api_init', function () {
     register_rest_route('util-api/v1', '/test', array(
@@ -300,7 +369,12 @@ add_action('rest_api_init', function () {
         'methods' => 'GET',
         'callback' => 'get_year_range_for_posts_callback',
     ));
-    register_rest_route('util-api/v1', '/block-styles', array(
+    register_rest_route('dg/v1', '/page-styles/(?P<id>\\d+)', array(
+        'methods' => 'GET',
+        'callback' => 'get_page_styles_callback',
+        'permission_callback' => '__return_true',
+    ));
+    register_rest_route('dg/v1', '/block-styles', array(
         'methods' => 'GET',
         'callback' => 'get_block_styles_callback',
         'permission_callback' => '__return_true',
